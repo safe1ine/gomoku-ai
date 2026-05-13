@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import socket
 import sqlite3
 import threading
 import time
@@ -182,6 +183,19 @@ class Store:
             )
             """,
             """
+            CREATE TABLE IF NOT EXISTS error_details (
+              id TEXT PRIMARY KEY,
+              game_id TEXT NOT NULL,
+              move_number INTEGER NOT NULL,
+              model_id TEXT NOT NULL,
+              attempt INTEGER NOT NULL,
+              error_type TEXT NOT NULL,
+              error_message TEXT NOT NULL,
+              raw_output TEXT,
+              created_at TEXT NOT NULL
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS model_stats (
               id TEXT PRIMARY KEY,
               tournament_id TEXT NOT NULL,
@@ -279,6 +293,12 @@ class LlmClient:
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", "replace")
             raise RuntimeError(f"HTTP {exc.code}: {body[:800]}") from exc
+        except (TimeoutError, socket.timeout) as exc:
+            raise ModelRequestTimeoutError("The read operation timed out") from exc
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                raise ModelRequestTimeoutError("The read operation timed out") from exc
+            raise
 
     def _stream_request(self, url, headers, payload):
         data = json.dumps(payload).encode("utf-8")
@@ -288,6 +308,12 @@ class LlmClient:
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", "replace")
             raise RuntimeError(f"HTTP {exc.code}: {body[:800]}") from exc
+        except (TimeoutError, socket.timeout) as exc:
+            raise ModelRequestTimeoutError("The read operation timed out") from exc
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                raise ModelRequestTimeoutError("The read operation timed out") from exc
+            raise
         return resp
 
     def call_openai(self, model, prompt, on_chunk=None):
@@ -313,45 +339,48 @@ class LlmClient:
         resp = self._stream_request(url, headers, payload)
         reasoning_parts = []
         text_parts = []
-        for line in resp:
-            line = line.decode("utf-8", "replace").strip()
-            if not line.startswith("data: "):
-                continue
-            payload_str = line[6:]
-            if payload_str == "[DONE]":
-                break
-            try:
-                evt = json.loads(payload_str)
-            except json.JSONDecodeError:
-                continue
-            etype = evt.get("type", "")
-            if etype == "response.reasoning_summary_text.delta":
-                delta = evt.get("delta", "")
-                if delta:
-                    reasoning_parts.append(delta)
-                    on_chunk("reasoning", delta)
-            elif etype == "response.output_text.delta":
-                delta = evt.get("delta", "")
-                if delta:
-                    text_parts.append(delta)
-                    on_chunk("text", delta)
-            elif etype == "response.reasoning_summary_part.done":
-                pass
-            elif etype == "response.output_text.done":
-                pass
-            elif etype == "response.completed":
-                rd = evt.get("response", {})
-                if not text_parts:
-                    text_parts.append(extract_openai_response_text(rd))
-                if not reasoning_parts:
-                    for item in rd.get("output", []) or []:
-                        for c in item.get("content", []) or []:
-                            if isinstance(c, dict) and c.get("type") == "reasoning_summary":
-                                for p in c.get("summary", []) or []:
-                                    t = p.get("text", "")
-                                    if t:
-                                        reasoning_parts.append(t)
-                                        on_chunk("reasoning", t)
+        try:
+            for line in resp:
+                line = line.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload_str = line[5:].lstrip()
+                if payload_str == "[DONE]":
+                    break
+                try:
+                    evt = json.loads(payload_str)
+                except json.JSONDecodeError:
+                    continue
+                etype = evt.get("type", "")
+                if etype == "response.reasoning_summary_text.delta":
+                    delta = evt.get("delta", "")
+                    if delta:
+                        reasoning_parts.append(delta)
+                        on_chunk("reasoning", delta)
+                elif etype == "response.output_text.delta":
+                    delta = evt.get("delta", "")
+                    if delta:
+                        text_parts.append(delta)
+                        on_chunk("text", delta)
+                elif etype == "response.reasoning_summary_part.done":
+                    pass
+                elif etype == "response.output_text.done":
+                    pass
+                elif etype == "response.completed":
+                    rd = evt.get("response", {})
+                    if not text_parts:
+                        text_parts.append(extract_openai_response_text(rd))
+                    if not reasoning_parts:
+                        for item in rd.get("output", []) or []:
+                            for c in item.get("content", []) or []:
+                                if isinstance(c, dict) and c.get("type") == "reasoning_summary":
+                                    for p in c.get("summary", []) or []:
+                                        t = p.get("text", "")
+                                        if t:
+                                            reasoning_parts.append(t)
+                                            on_chunk("reasoning", t)
+        except (TimeoutError, socket.timeout) as exc:
+            raise ModelRequestTimeoutError("The read operation timed out") from exc
         full_text = "".join(text_parts) if text_parts else "".join(reasoning_parts)
         return parse_move_text(full_text), full_text
 
@@ -383,30 +412,33 @@ class LlmClient:
         resp = self._stream_request(url, headers, payload)
         reasoning_parts = []
         text_parts = []
-        for line in resp:
-            line = line.decode("utf-8", "replace").strip()
-            if not line.startswith("data: "):
-                continue
-            payload_str = line[6:]
-            try:
-                evt = json.loads(payload_str)
-            except json.JSONDecodeError:
-                continue
-            etype = evt.get("type", "")
-            if etype == "content_block_delta":
-                delta = evt.get("delta", {})
-                dtype = delta.get("type", "")
-                if dtype == "thinking_delta":
-                    t = delta.get("thinking", "")
-                    if t:
-                        reasoning_parts.append(t)
-                        on_chunk("reasoning", t)
-                elif dtype == "text_delta":
-                    t = delta.get("text", "")
-                    if t:
-                        text_parts.append(t)
-                        on_chunk("text", t)
-        full_text = "".join(text_parts) if text_parts else "".join(reasoning_parts)
+        try:
+            for line in resp:
+                line = line.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload_str = line[5:].lstrip()
+                try:
+                    evt = json.loads(payload_str)
+                except json.JSONDecodeError:
+                    continue
+                etype = evt.get("type", "")
+                if etype == "content_block_delta":
+                    delta = evt.get("delta", {})
+                    dtype = delta.get("type", "")
+                    if dtype == "thinking_delta":
+                        t = delta.get("thinking", "")
+                        if t:
+                            reasoning_parts.append(t)
+                            on_chunk("reasoning", t)
+                    elif dtype == "text_delta":
+                        t = delta.get("text", "")
+                        if t:
+                            text_parts.append(t)
+                            on_chunk("text", t)
+        except (TimeoutError, socket.timeout) as exc:
+            raise ModelRequestTimeoutError("The read operation timed out") from exc
+        full_text = "".join(text_parts)
         return parse_move_text(full_text), full_text
 
 
@@ -425,11 +457,29 @@ def extract_openai_response_text(data):
     return json.dumps(data)
 
 
+class MoveParseError(ValueError):
+    def __init__(self, message, raw_output):
+        super().__init__(message)
+        self.raw_output = raw_output
+
+
+class EmptyMoveResponseError(ValueError):
+    def __init__(self, raw_output):
+        super().__init__("AI response is empty")
+        self.raw_output = raw_output
+
+
+class ModelRequestTimeoutError(TimeoutError):
+    pass
+
+
 def parse_move_text(text):
+    if not text.strip():
+        raise EmptyMoveResponseError(text)
     match = re.search(r"\{\s*\"x\"\s*:\s*(-?\d+)\s*,\s*\"y\"\s*:\s*(-?\d+)\s*\}", text)
     if match:
         return {"x": int(match.group(1)), "y": int(match.group(2))}
-    raise ValueError("AI response does not contain move JSON")
+    raise MoveParseError("AI response does not contain move JSON", text)
 
 
 class App:
@@ -445,6 +495,7 @@ class App:
         self.running_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.tournament_id = self.create_or_restore_tournament()
+        self.sync_models_with_config()
         self.reset_running_games()
         self.scheduler_thread = threading.Thread(target=self.scheduler_loop, daemon=True)
         self.scheduler_thread.start()
@@ -452,36 +503,58 @@ class App:
     def create_or_restore_tournament(self):
         existing = self.store.query_one("SELECT * FROM tournaments ORDER BY created_at DESC LIMIT 1")
         if existing:
-            self.ensure_games_per_pairing(existing["id"])
             return existing["id"]
         tournament_id = new_id("tour")
-        total_games = len(self.models) * (len(self.models) - 1) * self.games_per_pairing
         ts = now_iso()
         self.store.execute(
             "INSERT INTO tournaments(id,name,status,total_games,finished_games,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
-            (tournament_id, "AI Gomoku Tournament", "running", total_games, 0, ts, ts),
+            (tournament_id, "AI Gomoku Tournament", "running", 0, 0, ts, ts),
         )
-        for index, model in enumerate(self.models):
-            self.store.execute(
-                "INSERT INTO models(id,tournament_id,display_name,provider_type,provider_index,provider_model_id,baseurl,sort_order,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                (model["id"], tournament_id, model["display_name"], model["provider_type"], model["provider_index"], model["provider_model_id"], model["baseurl"], index, ts),
-            )
-        for i in range(len(self.models)):
-            for j in range(len(self.models)):
-                if i == j:
-                    continue
-                pairing_id = new_id("pair")
-                a, b = self.models[i], self.models[j]
-                self.store.execute(
-                    "INSERT INTO pairings(id,tournament_id,model_a_id,model_b_id,status,games_total,games_finished) VALUES(?,?,?,?,?,?,?)",
-                    (pairing_id, tournament_id, a["id"], b["id"], "waiting", self.games_per_pairing, 0),
-                )
-                for game_index in range(self.games_per_pairing):
-                    self.store.execute(
-                        "INSERT INTO games(id,tournament_id,pairing_id,game_index,status,black_model_id,white_model_id,current_turn,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (new_id("game"), tournament_id, pairing_id, game_index + 1, "waiting", a["id"], b["id"], "black", ts, ts),
-                    )
         return tournament_id
+
+    def sync_models_with_config(self):
+        ts = now_iso()
+        expected = {model["id"]: (index, model) for index, model in enumerate(self.models)}
+        existing = self.store.query("SELECT * FROM models WHERE tournament_id=?", (self.tournament_id,))
+        existing_ids = {model["id"] for model in existing}
+        expected_ids = set(expected)
+        removed_ids = existing_ids - expected_ids
+        if removed_ids:
+            placeholders = ",".join("?" for _ in removed_ids)
+            removed_args = list(removed_ids)
+            pairings = self.store.query(
+                f"SELECT id FROM pairings WHERE tournament_id=? AND (model_a_id IN ({placeholders}) OR model_b_id IN ({placeholders}))",
+                [self.tournament_id] + removed_args + removed_args,
+            )
+            pairing_ids = [pairing["id"] for pairing in pairings]
+            if pairing_ids:
+                pairing_placeholders = ",".join("?" for _ in pairing_ids)
+                games = self.store.query(f"SELECT id FROM games WHERE pairing_id IN ({pairing_placeholders})", pairing_ids)
+                game_ids = [game["id"] for game in games]
+                if game_ids:
+                    game_placeholders = ",".join("?" for _ in game_ids)
+                    self.store.execute(f"DELETE FROM error_details WHERE game_id IN ({game_placeholders})", game_ids)
+                    self.store.execute(f"DELETE FROM reasoning_chunks WHERE game_id IN ({game_placeholders})", game_ids)
+                    self.store.execute(f"DELETE FROM moves WHERE game_id IN ({game_placeholders})", game_ids)
+                    self.store.execute(f"DELETE FROM games WHERE id IN ({game_placeholders})", game_ids)
+                self.store.execute(f"DELETE FROM pairings WHERE id IN ({pairing_placeholders})", pairing_ids)
+            self.store.execute(f"DELETE FROM model_stats WHERE tournament_id=? AND model_id IN ({placeholders})", [self.tournament_id] + removed_args)
+            self.store.execute(f"DELETE FROM models WHERE tournament_id=? AND id IN ({placeholders})", [self.tournament_id] + removed_args)
+        for model_id, (index, model) in expected.items():
+            exists = self.store.query_one("SELECT id FROM models WHERE tournament_id=? AND id=?", (self.tournament_id, model_id))
+            if exists:
+                self.store.execute(
+                    "UPDATE models SET display_name=?, provider_type=?, provider_index=?, provider_model_id=?, baseurl=?, sort_order=? WHERE tournament_id=? AND id=?",
+                    (model["display_name"], model["provider_type"], model["provider_index"], model["provider_model_id"], model["baseurl"], index, self.tournament_id, model_id),
+                )
+            else:
+                self.store.execute(
+                    "INSERT INTO models(id,tournament_id,display_name,provider_type,provider_index,provider_model_id,baseurl,sort_order,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (model_id, self.tournament_id, model["display_name"], model["provider_type"], model["provider_index"], model["provider_model_id"], model["baseurl"], index, ts),
+                )
+        self.ensure_games_per_pairing(self.tournament_id)
+        self.update_stats()
+        self.update_tournament_status()
 
     def ensure_games_per_pairing(self, tournament_id):
         ts = now_iso()
@@ -591,8 +664,10 @@ class App:
                     )
                 decision_start = time.time()
                 move, reason, inv_json, inv_move = self.ask_model_with_retry(model, stone, board, moves, legal, game, move_number, on_chunk)
-                total_invalid_json[model_id] = total_invalid_json.get(model_id, 0) + inv_json
-                total_invalid_move[model_id] = total_invalid_move.get(model_id, 0) + inv_move
+                if inv_json:
+                    total_invalid_json[model_id] = total_invalid_json.get(model_id, 0) + inv_json
+                if inv_move:
+                    total_invalid_move[model_id] = total_invalid_move.get(model_id, 0) + inv_move
                 self.store.execute(
                     "UPDATE games SET invalid_json_count=?, invalid_move_count=?, updated_at=? WHERE id=?",
                     (json.dumps(total_invalid_json), json.dumps(total_invalid_move), now_iso(), game_id),
@@ -624,16 +699,39 @@ class App:
         invalid_move = 0
         for attempt in range(self.retry_times + 1):
             prompt = self.build_prompt(model, stone, board, moves, legal, game, last_error)
+            attempt_output = [""]
+            def capture_chunk(ctype, delta):
+                attempt_output[0] += delta
+                if on_chunk:
+                    on_chunk(ctype, delta)
             try:
-                move, reason = self.llm.choose_move(model, prompt, board, legal, on_chunk)
+                move, reason = self.llm.choose_move(model, prompt, board, legal, capture_chunk)
                 if GomokuEngine.validate(board, move.get("x"), move.get("y")):
                     return move, reason, invalid_json, invalid_move
                 invalid_move += 1
                 last_error = f"Invalid move: {move}"
+                self.record_error_detail(game["id"], move_number, model["id"], attempt + 1, "invalid_move", last_error, json.dumps(move, ensure_ascii=False))
+            except MoveParseError as exc:
+                invalid_json += 1
+                last_error = str(exc)
+                self.record_error_detail(game["id"], move_number, model["id"], attempt + 1, "invalid_json", last_error, exc.raw_output or attempt_output[0])
+            except EmptyMoveResponseError as exc:
+                last_error = str(exc)
+                self.record_error_detail(game["id"], move_number, model["id"], attempt + 1, "empty_response", last_error, exc.raw_output or attempt_output[0])
+            except ModelRequestTimeoutError as exc:
+                last_error = str(exc)
+                self.record_error_detail(game["id"], move_number, model["id"], attempt + 1, "timeout", last_error, attempt_output[0])
             except Exception as exc:
                 invalid_json += 1
                 last_error = str(exc)
+                self.record_error_detail(game["id"], move_number, model["id"], attempt + 1, "request_error", last_error, attempt_output[0])
         raise ValueError(last_error or "AI failed to return legal move")
+
+    def record_error_detail(self, game_id, move_number, model_id, attempt, error_type, error_message, raw_output):
+        self.store.execute(
+            "INSERT INTO error_details(id,game_id,move_number,model_id,attempt,error_type,error_message,raw_output,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (new_id("err"), game_id, move_number, model_id, attempt, error_type, error_message, raw_output or "", now_iso()),
+        )
 
     def build_prompt(self, model, stone, board, moves, legal, game, last_error=None):
         rows = []
@@ -646,7 +744,9 @@ class App:
             "规则：黑棋先手；横向、纵向或对角线连续五子即获胜；不使用禁手规则。",
             f"你执{color_name}，棋子标记为 {stone.upper()}。",
             "请尽量减少思考过程输出，只保留必要判断；不要展开长篇分析。",
-            "最终回复必须只包含一个 JSON 对象，不要包含解释、Markdown 或额外文本。",
+            "最终回复必须只包含一个严格 JSON 对象，不要包含解释、Markdown、代码块或任何额外文本。",
+            "JSON 只能包含两个字段，字段顺序必须为 x 后 y，字段名必须使用英文双引号，字段值必须是整数。",
+            "唯一有效格式示例：{\"x\": 7, \"y\": 7}",
             "棋盘坐标使用从 0 开始的索引：x 表示列，y 表示行。B 表示黑子，W 表示白子，. 表示空位。",
             "当前棋盘如下，行顺序为 y=0 到 y=14：",
             "\n".join(rows),
@@ -654,8 +754,8 @@ class App:
             "\n".join(history) if history else "暂无历史落子。",
         ]
         if last_error:
-            parts.append(f"上一次回复无效：{last_error}。请选择一个空位落子。")
-        parts.append('请只返回下一步落子的 JSON：{"x": number, "y": number}')
+            parts.append(f"上一次回复无效：{last_error}。请重新选择一个空位落子，并严格按指定 JSON 格式返回。")
+        parts.append('请只返回下一步落子的严格 JSON：{"x": number, "y": number}')
         return "\n\n".join(parts)
 
     def finish_game(self, game, result, winner_model_id, failure_model_id, failure_reason):
@@ -720,15 +820,17 @@ class App:
                     points_by_model[winner] += 15
                 else:
                     points_by_model[winner] += 20
-                if total_moves <= 15:
+                loser_is_black = loser == black
+                offset = 5 if loser_is_black else 0
+                if total_moves <= 15 + offset:
                     pass
-                elif total_moves <= 20:
+                elif total_moves <= 20 + offset:
                     points_by_model[loser] += 1
-                elif total_moves <= 24:
+                elif total_moves <= 24 + offset:
                     points_by_model[loser] += 2
-                elif total_moves <= 28:
+                elif total_moves <= 28 + offset:
                     points_by_model[loser] += 3
-                elif total_moves <= 30:
+                elif total_moves <= 30 + offset:
                     points_by_model[loser] += 4
                 else:
                     points_by_model[loser] += 5
@@ -761,7 +863,7 @@ class App:
         total = self.store.query_one("SELECT COUNT(*) AS c FROM games WHERE tournament_id=?", (self.tournament_id,))["c"]
         finished = self.store.query_one("SELECT COUNT(*) AS c FROM games WHERE tournament_id=? AND status='finished'", (self.tournament_id,))["c"]
         status = "finished" if total and finished == total else "running"
-        self.store.execute("UPDATE tournaments SET status=?, finished_games=?, updated_at=? WHERE id=?", (status, finished, now_iso(), self.tournament_id))
+        self.store.execute("UPDATE tournaments SET status=?, total_games=?, finished_games=?, updated_at=? WHERE id=?", (status, total, finished, now_iso(), self.tournament_id))
 
     def model_by_id(self, model_id):
         for model in self.models:
@@ -778,7 +880,12 @@ class App:
         models = self.store.query("SELECT * FROM models WHERE tournament_id=? ORDER BY sort_order", (self.tournament_id,))
         stats = self.store.query("SELECT * FROM model_stats WHERE tournament_id=?", (self.tournament_id,))
         pairings = self.store.query("SELECT * FROM pairings WHERE tournament_id=?", (self.tournament_id,))
-        return {"tournament": tournament, "models": models, "stats": stats, "pairings": pairings}
+        games = self.store.query("SELECT id,tournament_id,pairing_id,game_index,status,black_model_id,white_model_id,current_turn,winner_model_id,result,failure_model_id,invalid_json_count,invalid_move_count FROM games WHERE tournament_id=?", (self.tournament_id,))
+        moves = self.store.query("SELECT game_id, COUNT(*) AS total_moves FROM moves GROUP BY game_id")
+        move_count_map = {m["game_id"]: m["total_moves"] for m in moves}
+        for g in games:
+            g["total_moves"] = move_count_map.get(g["id"], 0)
+        return {"tournament": tournament, "models": models, "stats": stats, "pairings": pairings, "games": games}
 
     def pairing(self, pairing_id):
         pairing = self.store.query_one("SELECT * FROM pairings WHERE id=?", (pairing_id,))
@@ -789,6 +896,7 @@ class App:
         game = self.store.query_one("SELECT * FROM games WHERE id=?", (game_id,))
         moves = self.store.query("SELECT * FROM moves WHERE game_id=? ORDER BY move_number", (game_id,))
         raw = self.store.query("SELECT move_number, model_id, content FROM reasoning_chunks WHERE game_id=? ORDER BY move_number", (game_id,))
+        errors = self.store.query("SELECT * FROM error_details WHERE game_id=? ORDER BY created_at, move_number, attempt", (game_id,))
         merged = {}
         for r in raw:
             key = (r["move_number"], r["model_id"])
@@ -797,7 +905,7 @@ class App:
             else:
                 merged[key] = {"move_number": r["move_number"], "model_id": r["model_id"], "content": r["content"]}
         reasoning = sorted(merged.values(), key=lambda v: v["move_number"])
-        return {"game": game, "moves": moves, "reasoning": reasoning, "models": self.store.query("SELECT * FROM models WHERE tournament_id=?", (self.tournament_id,))}
+        return {"game": game, "moves": moves, "reasoning": reasoning, "errors": errors, "models": self.store.query("SELECT * FROM models WHERE tournament_id=?", (self.tournament_id,))}
 
     def retry_game(self, game_id):
         game = self.store.query_one("SELECT * FROM games WHERE id=?", (game_id,))
@@ -808,6 +916,7 @@ class App:
         ts = now_iso()
         self.store.execute("DELETE FROM moves WHERE game_id=?", (game_id,))
         self.store.execute("DELETE FROM reasoning_chunks WHERE game_id=?", (game_id,))
+        self.store.execute("DELETE FROM error_details WHERE game_id=?", (game_id,))
         self.store.execute(
             "UPDATE games SET status='waiting', current_turn='black', winner_model_id=NULL, result=NULL, failure_model_id=NULL, failure_reason=NULL, started_at=NULL, finished_at=NULL, updated_at=? WHERE id=?",
             (ts, game_id),
@@ -834,6 +943,22 @@ class App:
         self.update_stats()
         self.update_tournament_status()
         return self.game_detail(game_id)
+
+    def continue_failed_games(self):
+        games = self.store.query("SELECT id FROM games WHERE tournament_id=? AND result='failed' AND status!='running'", (self.tournament_id,))
+        changed = 0
+        for game in games:
+            self.continue_game(game["id"])
+            changed += 1
+        return {"updated": changed}
+
+    def retry_failed_games(self):
+        games = self.store.query("SELECT id FROM games WHERE tournament_id=? AND result='failed' AND status!='running'", (self.tournament_id,))
+        changed = 0
+        for game in games:
+            self.retry_game(game["id"])
+            changed += 1
+        return {"updated": changed}
 
 
 CONFIG = read_config()
@@ -868,6 +993,16 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/errors/continue":
+            try:
+                return self.send_json(APP.continue_failed_games())
+            except ValueError as exc:
+                return self.send_json({"error": str(exc)}, 400)
+        if path == "/api/errors/retry":
+            try:
+                return self.send_json(APP.retry_failed_games())
+            except ValueError as exc:
+                return self.send_json({"error": str(exc)}, 400)
         if path.startswith("/api/games/") and path.endswith("/retry"):
             game_id = path.split("/")[-2]
             try:
